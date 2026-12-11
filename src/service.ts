@@ -10666,6 +10666,9 @@ export class ProjectService {
         return [failed(action.name, 'message' in result ? String(result.message) : result.status)];
       }
       case 'move': {
+        if (await this.isRootNode(action.nodeId, sessionId)) {
+          return [{ kind: 'move', target: action.nodeId, status: 'skipped', message: '根节点不动（提示词纪律）' }];
+        }
         const result = await this.reparentSubtree({
           nodeId: action.nodeId,
           parentId: action.toParentId,
@@ -10728,6 +10731,9 @@ export class ProjectService {
           : [{ kind: 'split', target: action.nodeId, status: 'skipped', message: '没有给出子节点名' }];
       }
       case 'merge': {
+        if (await this.isRootNode(action.nodeId, sessionId)) {
+          return [{ kind: 'merge', target: action.nodeId, status: 'skipped', message: '根节点不动（提示词纪律）' }];
+        }
         /** 先把子节点搬到目标下，空了再删；搬不动就保留并如实说。 */
         const before = await this.derive(sessionId);
         const children = before.derived.index.childrenOf.get(action.nodeId) ?? [];
@@ -10758,11 +10764,21 @@ export class ProjectService {
         return [failed(action.nodeId, deleted.message ?? '合并后的删除被拒')];
       }
       case 'delete': {
+        if (await this.isRootNode(action.nodeId, sessionId)) {
+          return [{ kind: 'delete', target: action.nodeId, status: 'skipped', message: '根节点不动（提示词纪律）' }];
+        }
         const deleted = await this.deleteForRepair(action.nodeId, sessionId, budget);
         if (deleted.status === 'ok') return [ok(action.nodeId)];
         return [failed(action.nodeId, deleted.message ?? '删除被拒')];
       }
     }
+  }
+
+  /** 这个节点是不是根（`parentId === null`）—— 修树时根不动（提示词纪律，这里兜一道）。 */
+  private async isRootNode(nodeId: string, sessionId?: string): Promise<boolean> {
+    const { graph } = await this.derive(sessionId);
+    const node = graph.nodes[nodeId];
+    return node !== undefined && node.parentId === null;
   }
 
   /** 删除单个节点（面板 AI 修树路径：跳过逐条审批、仍写审计/墓碑）。 */
