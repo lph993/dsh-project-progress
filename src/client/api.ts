@@ -39,13 +39,25 @@ export interface FetchOutcome<T> {
   ok: boolean;
   value?: T;
   error?: string;
-}async function getJson<T>(path: string, signal?: AbortSignal): Promise<FetchOutcome<T>> {
+}/**
+ * 没有调用方 signal 时的**兜底超时**（0.3.79 审查发现：此前 fetch 没有超时，
+ * 宿主卡住/长连接被挂起时，面板会永远转圈）。
+ */
+function defaultSignal(ms: number, signal?: AbortSignal): AbortSignal | undefined {
+  if (signal !== undefined) return signal;
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+    return AbortSignal.timeout(ms);
+  }
+  return undefined;
+}
+
+async function getJson<T>(path: string, signal?: AbortSignal): Promise<FetchOutcome<T>> {
   try {
     const url = new URL(`./${ROUTE_PREFIX}${path}`.replace(/\/+/g, '/'), document.baseURI);
     const response = await fetch(url.toString(), {
       method: 'GET',
       headers: { accept: 'application/json' },
-      ...(signal ? { signal } : {}),
+      signal: defaultSignal(15_000, signal),
     });
     if (!response.ok) {
       return { ok: false, error: `HTTP ${response.status}` };
@@ -138,7 +150,8 @@ async function postJson<T>(
         ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
       },
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-      ...(signal ? { signal } : {}),
+      /** 修树/建树这类要调模型的请求给足时间；其余 POST 也一样（最多 3 分钟）。 */
+      signal: defaultSignal(180_000, signal),
     });
     if (!response.ok) return { ok: false, error: `HTTP ${response.status}` };
     return { ok: true, value: (await response.json()) as T };

@@ -200,11 +200,66 @@ export function registerRoutes(
     kind: 'prefix',
     path: ROUTE_PREFIX,
     handler: async (req, res) => {
-      const request = req as { url?: unknown; method?: unknown; on?: unknown };
+      const request = req as {
+        url?: unknown;
+        method?: unknown;
+        on?: unknown;
+        headers?: unknown;
+      };
       const url = typeof request.url === 'string' ? request.url : '';
       const method = typeof request.method === 'string' ? request.method : 'GET';
       const [path = '', query = ''] = url.split('?');
       const params = new URLSearchParams(query);
+
+      /**
+       * **跨站请求防护**（0.3.79 审查发现）。
+       *
+       * 这些路由监听在 `127.0.0.1`，但没有鉴权：任何本地进程、以及**任何网页**都能向
+       * `http://127.0.0.1:<port>/pm/...` 发请求。状态变更路由（`POST /pm/ai/repair` 会直接改树、
+       * `POST /pm/ai/build` 会花模型钱、`POST /pm/settings`、`POST /pm/node/action`…）
+       * 如果接受跨站"简单请求"（form / `no-cors`），就是典型的 **CSRF**。
+       *
+       * 判据（只对带 `Origin` 的请求生效，curl/测试没有 Origin 照常放行）：
+       * 1. `Origin` 的 host 必须等于 `Host`（同源）；
+       * 2. 状态变更方法必须声明 `content-type: application/json` —— 浏览器跨站无法在不触发
+       *    预检的情况下发出这种请求，而预检会被这里拒绝（没有 CORS 头）。
+       *
+       * 为什么不用 token：面板与宿主同源、无登录态，token 只能存在内存/页面里，
+       * 对"同源网页"没有额外防护力，反而会让 curl 调试变复杂。
+       */
+      const headers: Record<string, string> = {};
+      if (typeof request.headers === 'object' && request.headers !== null) {
+        for (const [key, value] of Object.entries(request.headers)) {
+          if (typeof value === 'string') headers[key.toLowerCase()] = value;
+        }
+      }
+      const origin = headers['origin'];
+      if (origin !== undefined) {
+        let sameHost = false;
+        try {
+          sameHost = headers['host'] !== undefined && new URL(origin).host === headers['host'];
+        } catch {
+          sameHost = false;
+        }
+        const stateChanging = method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS';
+        const contentType = (headers['content-type'] ?? '').toLowerCase();
+        if (!sameHost || (stateChanging && !contentType.startsWith('application/json'))) {
+          sendJson(res, 403, { ok: false, error: 'cross-origin request rejected' });
+          return;
+        }
+      }
+      /**
+       * **`Sec-Fetch-Site` 也要判**（0.3.79）：`<img>` / `fetch(no-cors)` 这类跨站 GET
+       * 不带 `Origin`（或只带 `null`），却能打到 `GET /pm/board?root=…` 上 ——
+       * 而 board 会更新"面板在看哪个工作区"（`panelScopeRoot`）。跨站请求不许改这个意图。
+       * 浏览器会带 `sec-fetch-site`（`cross-site` / `same-site` / `same-origin` / `none`）；
+       * 非浏览器调用没有这个头，照常放行。
+       */
+      const fetchSite = headers['sec-fetch-site'];
+      if (fetchSite !== undefined && fetchSite !== 'same-origin' && fetchSite !== 'none') {
+        sendJson(res, 403, { ok: false, error: 'cross-site request rejected' });
+        return;
+      }
 
       state.requestCount += 1;
       state.lastRequestAt = new Date().toISOString();
@@ -879,17 +934,34 @@ function readBody(request: { on?: unknown }): Promise<string> {
     }
     const chunks: string[] = [];
     let size = 0;
+    let rejected = false;
     const MAX = 64 * 1024;
     const on = request.on as (event: string, listener: (...args: unknown[]) => void) => void;
     on.call(request, 'data', (chunk: unknown) => {
-      size += typeof chunk === 'string' ? chunk.length : 0;
+      if (rejected) return;
+      /**
+       * ⚠️ **必须按字节算，不能只算 string**（0.3.79 审查发现）：
+       * Node 的 `data` 默认是 Buffer，`typeof chunk === 'string'` 为假 ⇒ 原实现
+       * 大小永远是 0，64KB 上限形同虚设（本地进程可以拿超大 body 打满内存）。
+       */
+      const bytes =
+        typeof chunk === 'string'
+          ? Buffer.byteLength(chunk, 'utf8')
+          : Buffer.isBuffer(chunk)
+            ? chunk.length
+            : 0;
+      size += bytes;
       if (size > MAX) {
+        rejected = true;
+        chunks.length = 0;
         resolve('');
         return;
       }
-      chunks.push(String(chunk));
+      chunks.push(typeof chunk === 'string' ? chunk : String(chunk));
     });
-    on.call(request, 'end', () => resolve(chunks.join('')));
+    on.call(request, 'end', () => {
+      if (!rejected) resolve(chunks.join(''));
+    });
     on.call(request, 'error', () => resolve(''));
   });
 }
@@ -970,7 +1042,10 @@ function esc(value: unknown): string {
   return String(value)
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
+    .replace(/>/g, '&gt;')
+    /** 0.3.79：属性位（`class="..."`）也要安全 —— 只转义 <> 在引号里不够。 */
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 /** 渲染插件注册表区块（官方口径：PENDING 即"静默不加载"）。 */

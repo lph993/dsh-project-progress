@@ -63,6 +63,12 @@ async function git(
         env,
         maxBuffer: options.maxBuffer ?? 16 * 1024 * 1024,
         windowsHide: true,
+        /**
+         * **超时**（0.3.79 审查发现）：git 在锁文件损坏、网络文件系统、巨型仓库上可能挂很久，
+         * 而这里没有超时 ⇒ 一次建点/活动轮询能把整条调用链卡死（面板上也表现为"没反应"）。
+         * 120 秒对正常仓库足够宽裕；超时按失败返回，调用方已有降级路径。
+         */
+        timeout: 120_000,
       },
     );
     return { ok: true, stdout: stdout.toString(), stderr: stderr.toString() };
