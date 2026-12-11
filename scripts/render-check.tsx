@@ -716,83 +716,69 @@ check('未归属改动弹窗（错误要显示）', () => {
 });
 
 /**
- * **AI 审树弹窗**（0.3.71）：先确认"会花一次模型调用"，再展示方案。
+ * **AI 修树弹窗**（0.3.76）：点一次 → 直接执行（不再逐条确认），结果逐条回报。
  *
- * 关键是**边界**：重命名/补描述/移动给「采纳」，删除/合并/拆分**只展示** ——
- * 不能让一次点击就删枝。这一条比"界面好看"重要得多。
+ * 关键的边界从"只能采纳安全动作"变成了"**已自动执行**、逐条给结果"：
+ * 失败的必须标 ✗ 并给原因，不许把失败说成成功。
  */
-check('AI 审树：确认页先说明"会调用一次模型、不改树"', () => {
+check('AI 修树：忙碌态说清"正在直接修改、会自动打回滚点"', () => {
   const html = renderToStaticMarkup(
     React.createElement(AiRepairModal, {
-      stage: 'confirm',
-      busy: false,
-      applied: new Set<string>(),
+      busy: true,
       nodeNameOf: () => '',
-      onStart: () => {},
-      onApply: () => {},
       onClose: () => {},
     }),
   );
-  if (!html.includes('调用一次模型')) throw new Error('确认页必须说清会花一次模型调用');
-  if (!html.includes('不改任何节点')) throw new Error('确认页必须说清不改树');
-  if (!html.includes('data-pm-repair-start')) throw new Error('确认页没有"开始审查"按钮');
+  if (!html.includes('data-pm-repair-busy')) throw new Error('忙碌态没有提示');
+  if (!html.includes('直接修改')) throw new Error('必须说清会直接改树');
+  if (!html.includes('打回滚点')) throw new Error('必须说清执行前打回滚点');
   return html;
 });
 
-check('AI 审树：方案页只给安全动作「采纳」，删除/合并/拆分只展示', () => {
+check('AI 修树：结果页逐条显示已执行（✓/✗）、计数与回滚点', () => {
   const html = renderToStaticMarkup(
     React.createElement(AiRepairModal, {
-      stage: 'result',
       busy: false,
-      applied: new Set<string>(),
       nodeNameOf: (id) => (id === 'n1' ? '登录页' : id === 'n2' ? '前端' : '未知节点'),
       outcome: {
         status: 'ok',
-        summary: '两个同名枝应该合并',
+        summary: '合并两个枝并补一个节点',
         route: 'test / model',
         nodeCount: 12,
-        actions: [
-          { kind: 'rename', nodeId: 'n1', newName: '登录页（旧版）', reason: '名字过时' },
-          { kind: 'move', nodeId: 'n1', toParentId: 'n2', reason: '挂错父节点' },
-          { kind: 'delete', nodeId: 'n1', reason: '与下一节重复' },
+        actions: [],
+        applied: [
+          { kind: 'add', target: '注册页', status: 'ok' },
+          { kind: 'move', target: '登录页', nodeId: 'n1', status: 'ok' },
+          { kind: 'delete', target: '旧入口', nodeId: 'n2', status: 'failed', message: '同级已存在同名节点' },
         ],
+        counts: { added: 1, moved: 1, renamed: 0, described: 0, merged: 0, split: 0, deleted: 0, failed: 1, skipped: 0 },
+        snapshot: 'snap-1',
         uncertain: [{ nodeIds: ['n1'], question: '这一枝是不是该拆？' }],
         rejected: [{ reason: 'nodeId 不在白名单', raw: null }],
-        mechanical: { actions: [{}, {}], notes: [] },
+        mechanical: { actions: [], notes: [] },
       },
       error: undefined,
-      onStart: () => {},
-      onApply: () => {},
       onClose: () => {},
     }),
   );
-  if (!html.includes('登录页')) throw new Error('动作里没把 nodeId 翻译成节点名');
-  if (!html.includes('登录页（旧版）')) throw new Error('重命名的新名字丢了');
-  if (!html.includes('前端')) throw new Error('移动的目标父节点名丢了');
-  if (!html.includes('需会话/审批')) throw new Error('删除必须标明要会话/审批，不能给一键采纳');
-  if (!html.includes('data-pm-repair-uncertain')) throw new Error('模型拿不准的部分必须展示');
-  if (!html.includes('data-pm-repair-rejected')) throw new Error('被校验拒掉的提议必须展示（不能静默丢）');
-  /**
-   * 采纳按钮只能出现在安全动作上：三个动作里只有 rename/move 能采纳（delete 不能），
-   * 所以按钮数必须恰好 2。
-   */
-  const applyButtons = occurrences(html, 'data-pm-repair-apply');
-  if (applyButtons !== 2) {
-    throw new Error(`采纳按钮只该出现在安全动作上（实际 ${applyButtons} 个，期望 2）`);
-  }
+  if (!html.includes('data-pm-repair-applied')) throw new Error('结果清单没渲染');
+  if (!html.includes('新增「注册页」')) throw new Error('新增动作没显示');
+  if (!html.includes('移动「登录页」')) throw new Error('移动动作没把 id 翻译成名字');
+  if (!html.includes('✗')) throw new Error('失败的动作没有标出来');
+  if (!html.includes('失败 1')) throw new Error('计数里没有失败数');
+  if (!html.includes('回滚点：snap-1')) throw new Error('回滚点没显示');
+  if (html.includes('data-pm-repair-apply')) throw new Error('不该再有逐条采纳按钮（已自动执行）');
+  if (!html.includes('data-pm-repair-uncertain')) throw new Error('拿不准的部分必须展示');
+  if (!html.includes('data-pm-repair-rejected')) throw new Error('被拒提议必须展示（不能静默丢）');
   return html;
 });
 
-check('AI 审树：失败要说出来（不许静默）', () => {
+check('AI 修树：失败要说出来（不许静默）', () => {
   const html = renderToStaticMarkup(
     React.createElement(AiRepairModal, {
-      stage: 'result',
       busy: false,
-      applied: new Set<string>(),
       nodeNameOf: () => '',
       error: '模型路由未配置（no-route）',
-      onStart: () => {},
-      onApply: () => {},
       onClose: () => {},
     }),
   );

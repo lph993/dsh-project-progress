@@ -6302,7 +6302,8 @@ test('POST /pm/ai/repair：只提议不改树，坏提议进 rejected（0.3.71�
       text = chunk ?? '';
     },
   };
-  const body = JSON.stringify({ sessionId: 'session-repair' });
+  /** 0.3.76 起路由默认直接执行；这条用例专门钉"只提议"的兼容分支（`apply:false`）。 */
+  const body = JSON.stringify({ sessionId: 'session-repair', apply: false });
   await route.handler(
     {
       url: '/pm/ai/repair',

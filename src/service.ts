@@ -210,7 +210,7 @@ import {
   type LlmStreamLike,
 } from './ai/tree-builder.ts';
 import { AI_REPAIR_SYSTEM_PROMPT, buildRepairPrompt, type RepairNodeView } from './ai/repair.ts';
-import { parseRepairPlan, type RepairParseResult } from './ai/repair-parse.ts';
+import { parseRepairPlan, type RepairAction, type RepairParseResult } from './ai/repair-parse.ts';
 import { planConsolidation, type ConsolidateNode, type ConsolidatePlan } from './domain/consolidate.ts';
 import { describeTreeShape, summarizeTreeShape } from './domain/tree-shape.ts';
 import {
@@ -709,6 +709,58 @@ export interface AiLastBuildView {
     state: 'hit' | 'resume' | 'miss';
     savedTokens?: number;
     changed?: { added: string[]; removed: string[]; changed: string[] };
+  };
+}
+
+/** **AI 修树**的一条执行结果（0.3.76）。 */
+export interface AiRepairApplied {
+  kind: 'add' | 'merge' | 'move' | 'rename' | 'describe' | 'split' | 'delete';
+  /** 节点名或新增节点的名字（面板直接显示）。 */
+  target: string;
+  nodeId?: string;
+  status: 'ok' | 'skipped' | 'failed';
+  message?: string;
+}
+
+export interface AiRepairCounts {
+  added: number;
+  moved: number;
+  renamed: number;
+  described: number;
+  merged: number;
+  split: number;
+  deleted: number;
+  failed: number;
+  skipped: number;
+}
+
+export interface AiRepairResultOk {
+  status: 'ok';
+  summary: string;
+  /** 只提议（`apply:false`）时为空数组。 */
+  applied: AiRepairApplied[];
+  counts: AiRepairCounts;
+  /** 执行前自动打的那个回滚点（批量：取第一个；没建成则缺席）。 */
+  snapshot?: string;
+  route: string;
+  nodeCount: number;
+  uncertain: Array<{ nodeIds: string[]; question: string }>;
+  rejected: Array<{ reason: string; raw: unknown }>;
+  mechanical: ConsolidatePlan;
+}
+
+/** 全零的计数（`apply:false` 与初始化共用）。 */
+function emptyRepairCounts(): AiRepairCounts {
+  return {
+    added: 0,
+    moved: 0,
+    renamed: 0,
+    described: 0,
+    merged: 0,
+    split: 0,
+    deleted: 0,
+    failed: 0,
+    skipped: 0,
   };
 }
 
@@ -3276,6 +3328,13 @@ export class ProjectService {
     callId?: string;
     /** 发起这次删除的会话（据此把项目绑到**该会话**的工作区，见 `bindForCall`）。 */
     sessionId?: string;
+    /**
+     * **面板 AI 修树专用**（0.3.76）：用户点了一次「AI 修树」= 授权整批自动执行。
+     *
+     * 只由 `aiRepairTree` 传 `true`；工具路径永远不传 ⇒ 功能点删除照旧走审批通道。
+     * 传了它仍然会：写审计、打回滚点（快照）、如实回报每条结果。
+     */
+    panelAuthorized?: boolean;
   }): Promise<RemoveBatchResult> {
     const collected = await this.collectRemoveTargets({
       nodeIds: input.nodeIds,
@@ -3346,21 +3405,32 @@ export class ProjectService {
      */
     const featureTargets = targets.filter((id) => workingGraph.nodes[id]?.kind === 'feature');
     const needsApproval = featureTargets.length > 0;
-    const authorized = needsApproval
-      ? await this.authorize({
-          action: 'remove-branch',
-          toolName: input.toolName ?? 'pm_remove',
-          reason:
-            targets.length === 1
-              ? `删除功能点「${workingGraph.nodes[targets[0] ?? '']?.name ?? ''}」（policy=${input.policy}）`
-              : `批量删除 ${targets.length} 枝（其中 ${featureTargets.length} 个功能点：${featureTargets
-                  .slice(0, 3)
-                  .map((id) => workingGraph.nodes[id]?.name ?? id)
-                  .join('、')}${featureTargets.length > 3 ? ' 等' : ''}）`,
-          agent: input.agent,
-          callId: input.callId,
-        })
-      : { ok: true as const };
+    /**
+     * **面板 AI 修树**（0.3.76）：用户点一次按钮 = 授权整批，跳过逐条审批。
+     * 工具路径不会传 `panelAuthorized`，所以那条纪律没被放松。
+     */
+    const authorized =
+      needsApproval && input.panelAuthorized !== true
+        ? await this.authorize({
+            action: 'remove-branch',
+            toolName: input.toolName ?? 'pm_remove',
+            reason:
+              targets.length === 1
+                ? `删除功能点「${workingGraph.nodes[targets[0] ?? '']?.name ?? ''}」（policy=${input.policy}）`
+                : `批量删除 ${targets.length} 枝（其中 ${featureTargets.length} 个功能点：${featureTargets
+                    .slice(0, 3)
+                    .map((id) => workingGraph.nodes[id]?.name ?? id)
+                    .join('、')}${featureTargets.length > 3 ? ' 等' : ''}）`,
+            agent: input.agent,
+            callId: input.callId,
+          })
+        : { ok: true as const };
+    if (needsApproval && input.panelAuthorized === true) {
+      debugBus.info(
+        'confirm',
+        `AI 修树自动执行：功能点删除按面板授权放行（${targets.length} 枝，已打回滚点）`,
+      );
+    }
     // 用户已经表过态（无论通过还是被拒），待确认标记都该撤掉
     for (const id of targets) this.pendingRemovals.delete(id);
     if (!authorized.ok) {
@@ -10437,6 +10507,299 @@ export class ProjectService {
       mechanical,
       route: `${route.route.provider} / ${route.route.model}`,
       nodeCount: viewById.size,
+    };
+  }
+
+  /**
+   * **AI 修树：提议 + 自动执行**（0.3.76，用户口径："AI 审树就相当于修树……而且是不用确认的"）。
+   *
+   * ## 与 `aiPlanRepair` 的分工
+   *
+   * - `aiPlanRepair`：只提议（工具 `pm_ai_repair` 仍用它，模型在会话里看得见方案）；
+   * - `aiRepairTree`：提议后**直接执行**（面板按钮走这条）。
+   *
+   * ## 执行顺序与安全
+   *
+   * 1. **先打回滚点**（对每个根各建一个快照，失败不阻断，只记下来）；
+   * 2. 顺序：新增 → 移动 → 改名 → 描述 → 拆分 → 合并 → 删除（删除最后，避免删掉后面还要用的父）；
+   * 3. **预算**：单轮最多新增 80、删除 40 —— 防一次模型跑偏把整棵树清空；
+   * 4. 删除走 `panelAuthorized`（跳过逐条审批），但仍写审计、写墓碑；
+   * 5. 每条动作如实回报 `ok / skipped / failed`，不把失败说成成功。
+   */
+  async aiRepairTree(
+    input: { sessionId?: string; stream?: LlmStreamLike; signal?: AbortSignal; apply?: boolean } = {},
+  ): Promise<AiRepairResultOk | { status: 'denied'; reason: string; hint: string } | { status: 'error'; reason: string; message: string }> {
+    const plan = await this.aiPlanRepair({
+      ...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}),
+      ...(input.stream !== undefined ? { stream: input.stream } : {}),
+      ...(input.signal !== undefined ? { signal: input.signal } : {}),
+    });
+    if (plan.status !== 'ok') return plan;
+    if (input.apply === false) {
+      return { ...plan, applied: [], counts: emptyRepairCounts() };
+    }
+
+    const snapshot = await this.snapshotBeforeRepair(input.sessionId);
+    const applied: AiRepairApplied[] = [];
+    const counts = emptyRepairCounts();
+    const budget = { adds: 80, deletes: 40 };
+    /** 删除最后：先加/移/改，最后才砍，避免把后面动作还要用的父砍掉。 */
+    const order: Record<RepairAction['kind'], number> = {
+      add: 0,
+      move: 1,
+      rename: 2,
+      describe: 3,
+      split: 4,
+      merge: 5,
+      delete: 6,
+    };
+    const actions = [...plan.actions].sort((a, b) => order[a.kind] - order[b.kind]);
+    for (const action of actions) {
+      let results: AiRepairApplied[];
+      try {
+        results = await this.executeRepairAction(action, input.sessionId, budget);
+      } catch (error) {
+        results = [
+          {
+            kind: action.kind,
+            target: action.kind === 'add' ? action.name : (action as { nodeId: string }).nodeId,
+            status: 'failed',
+            message: error instanceof Error ? error.message : String(error),
+          },
+        ];
+      }
+      applied.push(...results);
+      for (const result of results) {
+        if (result.status === 'ok') {
+          const field =
+            result.kind === 'add'
+              ? 'added'
+              : result.kind === 'move'
+                ? 'moved'
+                : result.kind === 'rename'
+                  ? 'renamed'
+                  : result.kind === 'describe'
+                    ? 'described'
+                    : result.kind === 'merge'
+                      ? 'merged'
+                      : result.kind === 'split'
+                        ? 'split'
+                        : 'deleted';
+          counts[field] += 1;
+        } else if (result.status === 'failed') {
+          counts.failed += 1;
+        } else {
+          counts.skipped += 1;
+        }
+      }
+    }
+    return { ...plan, applied, counts, ...(snapshot !== undefined ? { snapshot } : {}) };
+  }
+
+  /** 修树前对每个根打一个回滚点（0.3.76）。失败不阻断执行，只记在内。 */
+  private async snapshotBeforeRepair(sessionId?: string): Promise<string | undefined> {
+    try {
+      const { graph } = await this.derive(sessionId);
+      const roots = graph.rootIds.filter((id) => graph.nodes[id]?.selfState !== 'removed').slice(0, 10);
+      let first: string | undefined;
+      for (const rootId of roots) {
+        const capture = await this.captureSnapshot({
+          nodeId: rootId,
+          reason: 'manual',
+          force: true,
+          ...(sessionId !== undefined ? { sessionId } : {}),
+        });
+        if (capture.created && capture.snapshotId !== undefined && first === undefined) {
+          first = capture.snapshotId;
+        }
+      }
+      return first;
+    } catch (error) {
+      debugBus.warn(
+        'ai',
+        `AI 修树前建回滚点失败（不影响执行，但没法一键回滚）：${error instanceof Error ? error.message : String(error)}`,
+      );
+      return undefined;
+    }
+  }
+
+  /** 执行单条修复动作，返回逐条结果（split 会产出多条）。 */
+  private async executeRepairAction(
+    action: RepairAction,
+    sessionId: string | undefined,
+    budget: { adds: number; deletes: number },
+  ): Promise<AiRepairApplied[]> {
+    const sid = sessionId !== undefined ? { sessionId } : {};
+    const failed = (
+      target: string,
+      message: string,
+    ): AiRepairApplied => ({ kind: action.kind, target, status: 'failed', message });
+    const ok = (target: string, extra?: { nodeId?: string; message?: string }): AiRepairApplied => ({
+      kind: action.kind,
+      target,
+      status: 'ok',
+      ...(extra?.nodeId !== undefined ? { nodeId: extra.nodeId } : {}),
+      ...(extra?.message !== undefined ? { message: extra.message } : {}),
+    });
+
+    switch (action.kind) {
+      case 'add': {
+        if (budget.adds <= 0) {
+          return [{ kind: 'add', target: action.name, status: 'skipped', message: '单轮新增预算（80）已用完' }];
+        }
+        budget.adds -= 1;
+        const refs = refsFromPaths(action.refs);
+        const result = await this.addNode({
+          parentId: action.parentId,
+          name: action.name,
+          kind: action.nodeKind,
+          ...(refs.length > 0 ? { refs } : {}),
+          ...(action.description !== undefined ? { description: action.description } : {}),
+          autoCreated: true,
+          addedMidway: true,
+          by: 'user',
+          ...sid,
+        });
+        if (result.status === 'ok' && result.nodeId !== undefined) {
+          return [ok(action.name, { nodeId: result.nodeId })];
+        }
+        return [failed(action.name, 'message' in result ? String(result.message) : result.status)];
+      }
+      case 'move': {
+        const result = await this.reparentSubtree({
+          nodeId: action.nodeId,
+          parentId: action.toParentId,
+          by: 'user',
+          reason: action.reason,
+          ...sid,
+        });
+        if (result.status === 'ok') return [ok(action.nodeId)];
+        return [failed(action.nodeId, 'message' in result ? String(result.message) : result.status)];
+      }
+      case 'rename':
+      case 'describe': {
+        const patch =
+          action.kind === 'rename' ? { name: action.newName } : { description: action.newDescription };
+        const result = await this.patchNode({
+          nodeId: action.nodeId,
+          patch,
+          by: 'user',
+          reason: action.reason,
+          ...sid,
+        });
+        if (result.status === 'ok') return [ok(action.nodeId)];
+        return [failed(action.nodeId, 'message' in result ? String(result.message) : result.status)];
+      }
+      case 'split': {
+        const results: AiRepairApplied[] = [];
+        for (const name of action.suggestedChildren.slice(0, 10)) {
+          if (budget.adds <= 0) {
+            results.push({
+              kind: 'split',
+              target: name,
+              status: 'skipped',
+              message: '单轮新增预算（80）已用完',
+            });
+            continue;
+          }
+          budget.adds -= 1;
+          const result = await this.addNode({
+            parentId: action.nodeId,
+            name,
+            kind: 'task',
+            autoCreated: true,
+            addedMidway: true,
+            by: 'user',
+            ...sid,
+          });
+          results.push(
+            result.status === 'ok'
+              ? { kind: 'split', target: name, status: 'ok' }
+              : {
+                  kind: 'split',
+                  target: name,
+                  status: 'failed',
+                  message: 'message' in result ? String(result.message) : result.status,
+                },
+          );
+        }
+        return results.length > 0
+          ? results
+          : [{ kind: 'split', target: action.nodeId, status: 'skipped', message: '没有给出子节点名' }];
+      }
+      case 'merge': {
+        /** 先把子节点搬到目标下，空了再删；搬不动就保留并如实说。 */
+        const before = await this.derive(sessionId);
+        const children = before.derived.index.childrenOf.get(action.nodeId) ?? [];
+        for (const child of children) {
+          const moved = await this.reparentSubtree({
+            nodeId: child,
+            parentId: action.intoNodeId,
+            by: 'user',
+            reason: action.reason,
+            ...sid,
+          });
+          if (moved.status !== 'ok') {
+            return [
+              failed(
+                action.nodeId,
+                `合并前搬子节点失败（${'message' in moved ? String(moved.message) : moved.status}）`,
+              ),
+            ];
+          }
+        }
+        const after = await this.derive(sessionId);
+        const remaining = after.derived.index.childrenOf.get(action.nodeId) ?? [];
+        if (remaining.length > 0) {
+          return [failed(action.nodeId, '子节点没搬空，保留该节点（未删除）')];
+        }
+        const deleted = await this.deleteForRepair(action.nodeId, sessionId, budget);
+        if (deleted.status === 'ok') return [ok(action.nodeId, { message: '已合并（子节点已搬走、空壳已删）' })];
+        return [failed(action.nodeId, deleted.message ?? '合并后的删除被拒')];
+      }
+      case 'delete': {
+        const deleted = await this.deleteForRepair(action.nodeId, sessionId, budget);
+        if (deleted.status === 'ok') return [ok(action.nodeId)];
+        return [failed(action.nodeId, deleted.message ?? '删除被拒')];
+      }
+    }
+  }
+
+  /** 删除单个节点（面板 AI 修树路径：跳过逐条审批、仍写审计/墓碑）。 */
+  private async deleteForRepair(
+    nodeId: string,
+    sessionId: string | undefined,
+    budget: { deletes: number },
+  ): Promise<{ status: 'ok' | 'skipped' | 'failed'; message?: string }> {
+    if (budget.deletes <= 0) {
+      return { status: 'skipped', message: '单轮删除预算（40）已用完' };
+    }
+    budget.deletes -= 1;
+    const sid = sessionId !== undefined ? { sessionId } : {};
+    const first = await this.removeBranch({
+      nodeIds: [nodeId],
+      policy: 'record',
+      panelAuthorized: true,
+      ...sid,
+    });
+    if (first.status === 'ok') return { status: 'ok' };
+    if (first.status === 'needs-confirm' && typeof first.confirmToken === 'string') {
+      const second = await this.removeBranch({
+        nodeIds: [nodeId],
+        policy: 'record',
+        confirmToken: first.confirmToken,
+        panelAuthorized: true,
+        ...sid,
+      });
+      if (second.status === 'ok') return { status: 'ok' };
+      return {
+        status: 'failed',
+        message: 'message' in second && typeof second.message === 'string' ? second.message : second.status,
+      };
+    }
+    return {
+      status: 'failed',
+      message: 'message' in first && typeof first.message === 'string' ? first.message : first.status,
     };
   }
 

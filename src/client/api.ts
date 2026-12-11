@@ -334,6 +334,15 @@ export function postAiCancel(
  * 不必先让会话帮忙调一次工具。**它会花一次模型调用**（面板点之前有确认框）。
  */
 export type AiRepairAction =
+  | {
+      kind: 'add';
+      parentId: string;
+      name: string;
+      nodeKind: 'feature' | 'task';
+      refs: string[];
+      description?: string;
+      reason: string;
+    }
   | { kind: 'merge'; nodeId: string; intoNodeId: string; reason: string }
   | { kind: 'move'; nodeId: string; toParentId: string; reason: string }
   | { kind: 'rename'; nodeId: string; newName: string; reason: string }
@@ -341,11 +350,37 @@ export type AiRepairAction =
   | { kind: 'split'; nodeId: string; suggestedChildren: string[]; reason: string }
   | { kind: 'delete'; nodeId: string; reason: string };
 
+/** 一条**已执行**的结果（0.3.76：AI 修树直接改树，不再逐条确认）。 */
+export interface AiRepairApplied {
+  kind: AiRepairAction['kind'];
+  target: string;
+  nodeId?: string;
+  status: 'ok' | 'skipped' | 'failed';
+  message?: string;
+}
+
+export interface AiRepairCounts {
+  added: number;
+  moved: number;
+  renamed: number;
+  described: number;
+  merged: number;
+  split: number;
+  deleted: number;
+  failed: number;
+  skipped: number;
+}
+
 export type AiRepairOutcome =
   | {
       status: 'ok';
       summary: string;
+      /** 提议的动作（已执行；`applied` 是逐条结果）。 */
       actions: AiRepairAction[];
+      applied: AiRepairApplied[];
+      counts: AiRepairCounts;
+      /** 执行前自动打的那个回滚点（批量时取第一个）。 */
+      snapshot?: string;
       /** 模型自己说拿不准的部分（原样展示，供人判断）。 */
       uncertain: Array<{ nodeIds: string[]; question: string }>;
       /** 被校验拒掉的提议（id 不在白名单 / 字段缺失）—— 如实展示，不静默丢。 */
@@ -360,11 +395,15 @@ export type AiRepairOutcome =
 
 export function postAiRepair(
   sessionId?: string,
+  apply = true,
   signal?: AbortSignal,
 ): Promise<FetchOutcome<AiRepairOutcome>> {
   return postJson<AiRepairOutcome>(
     '/ai/repair',
-    sessionId !== undefined && sessionId !== '' ? { sessionId } : {},
+    {
+      ...(sessionId !== undefined && sessionId !== '' ? { sessionId } : {}),
+      apply,
+    },
     signal,
   );
 }

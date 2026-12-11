@@ -1,9 +1,7 @@
 /**
- * **解析并校验 AI 的修复方案**（0.3.21）。
+ * **解析并校验 AI 的修复方案**（0.3.21；0.3.76 起动作会被**自动执行**）。
  *
- * ## 这一层的职责只有两件：**不许编**、**不许越界**
- *
- * 模型给的 JSON 不能直接进执行路径。本文件做两道闸：
+ * ## 这一层的职责：**不许编**、**不许越界**
  *
  * 1. **id 白名单**：动作里出现的每个 id 必须在"我发给它的那份清单"里 ——
  *    模型编一个不存在的 nodeId，动作当场作废（并如实记进 `rejected`，不静默丢）；
@@ -11,19 +9,28 @@
  *
  * ## 为什么作废要"记下来"而不是丢掉
  *
- * 用户要看到"AI 提了什么、其中哪些没被采纳、为什么"。静默丢弃会让面板看起来"AI 什么都没提"，
- * 而实际上它提了、只是不可执行 —— 那是两种完全不同的结论（一个是"树没问题"，
- * 一个是"AI 在编"），必须能分辨。
+ * 用户要看到"AI 提了什么、其中哪些没被执行、为什么"。静默丢弃会让面板看起来"AI 什么都没提"，
+ * 而实际上它提了、只是不可执行 —— 那是两种完全不同的结论，必须能分辨。
  *
- * ## 破坏性动作的定位
+ * ## 执行边界（0.3.76）
  *
- * 解析出来的动作**只是提议**。`delete` / `merge` 这类照旧要走既有的确认通道
- * （用户明确要求保留"动功能点要审批"）。本层不执行任何东西。
+ * 解析出来的动作会被 `aiRepairTree` **自动执行**（用户口径："不用确认"）：
+ * 执行前宿主自动打回滚点、执行后逐条回报状态；本层仍然**只解析**，不执行任何东西。
  */
-import { REPAIR_ACTION_KINDS } from './repair.ts';
+import type { NodeKind } from '../shared/types.ts';
+import { REPAIR_ACTION_KINDS, nodeKindOf } from './repair.ts';
 
 /** 一条被采纳的动作。 */
 export type RepairAction =
+  | {
+      kind: 'add';
+      parentId: string;
+      name: string;
+      nodeKind: NodeKind;
+      refs: string[];
+      description?: string;
+      reason: string;
+    }
   | { kind: 'merge'; nodeId: string; intoNodeId: string; reason: string }
   | { kind: 'move'; nodeId: string; toParentId: string; reason: string }
   | { kind: 'rename'; nodeId: string; newName: string; reason: string }
@@ -111,6 +118,43 @@ export function parseRepairPlan(text: string, knownIds: readonly string[]): Repa
     const kind = action['kind'];
     if (typeof kind !== 'string' || !(REPAIR_ACTION_KINDS as readonly string[]).includes(kind)) {
       result.rejected.push({ reason: `非法的动作类型：${String(kind)}`, raw });
+      continue;
+    }
+    /**
+     * **add 没有 nodeId**（它是新增），所以必须在下面的 nodeId 白名单**之前**处理。
+     * 但它的 `parentId` 同样要过白名单 —— 不许挂到不存在的父下。
+     */
+    if (kind === 'add') {
+      const rawParent = action['parentId'];
+      const parentId = isNonEmptyString(rawParent) ? stripIdWrapping(rawParent) : rawParent;
+      if (!isNonEmptyString(parentId) || !known.has(parentId)) {
+        result.rejected.push({ reason: `add 的 parentId 不在清单里：${String(rawParent)}`, raw });
+        continue;
+      }
+      const rawName = action['name'];
+      if (!isNonEmptyString(rawName)) {
+        result.rejected.push({ reason: 'add 缺 name', raw });
+        continue;
+      }
+      const refs = Array.isArray(action['refs'])
+        ? action['refs']
+            .filter(isNonEmptyString)
+            .map((ref) => ref.trim().replace(/\\/g, '/'))
+            .filter((ref) => ref !== '')
+            .slice(0, 30)
+        : [];
+      const description = isNonEmptyString(action['description'])
+        ? action['description'].trim()
+        : undefined;
+      result.actions.push({
+        kind: 'add',
+        parentId,
+        name: rawName.trim(),
+        nodeKind: nodeKindOf(action['nodeKind']),
+        refs,
+        ...(description !== undefined ? { description } : {}),
+        reason: isNonEmptyString(action['reason']) ? action['reason'] : '(模型未给理由)',
+      });
       continue;
     }
     const rawNodeId = action['nodeId'];

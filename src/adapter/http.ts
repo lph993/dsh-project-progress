@@ -405,16 +405,16 @@ export function registerRoutes(
 
           case 'POST /pm/ai/repair': {
             /**
-             * **AI 审树（只提议、不执行）**（0.3.71）。
+             * **AI 修树（默认直接执行）**（0.3.76，用户口径："AI 审树就相当于修树……不用确认"）。
              *
-             * 与 `pm_ai_repair` 工具同一个服务方法（`aiPlanRepair`）—— 面板只是给"人"一个入口，
-             * 不必先让会话帮忙调一次工具。
+             * - `apply: true`（默认）：提议 → **自动执行**（先打回滚点；新增/移动/合并/删除都执行）；
+             * - `apply: false`：只提议（保留给"只想看看"的调用方）。
              *
-             * **它会花一次模型调用**：面板在点之前有确认框（"会调用一次模型"）。
-             * 返回体里同时带**被校验拒掉的动作**与**模型自述拿不准的部分**（不静默丢）。
+             * 与 `pm_ai_repair` 工具的区别：工具仍然只提议（模型在会话里看方案），
+             * 面板按钮走这里 —— 用户点了一下 = 授权这一轮自动改树。
              */
             const body = (await readBody(request)).trim();
-            let parsed: { sessionId?: unknown } = {};
+            let parsed: { sessionId?: unknown; apply?: unknown } = {};
             if (body !== '') {
               try {
                 parsed = JSON.parse(body) as typeof parsed;
@@ -427,9 +427,11 @@ export function registerRoutes(
               typeof parsed.sessionId === 'string' && parsed.sessionId !== ''
                 ? parsed.sessionId
                 : (params.get('sessionId') ?? undefined);
+            const apply = parsed.apply !== false;
             const outcome = await service.runPanelIntent(sessionId, () =>
-              service.aiPlanRepair({
+              service.aiRepairTree({
                 ...(sessionId !== undefined ? { sessionId } : {}),
+                apply,
               }),
             );
             sendJson(res, 200, outcome);

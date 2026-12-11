@@ -122,3 +122,52 @@ describe('parseRepairPlan：白名单与动作集（不许编、不许越界）'
     assert.ok(out.rejected[0]?.reason.includes('不可定位'));
   });
 });
+
+describe('parseRepairPlan：add（0.3.76 直接修树）', () => {
+  it('合法的 add 会被采纳（parentId 过白名单、refs 归一化）', () => {
+    const out = parseRepairPlan(
+      reply({
+        summary: '补一个缺失的节点',
+        actions: [
+          {
+            kind: 'add',
+            parentId: 'n2',
+            name: '注册页',
+            nodeKind: 'feature',
+            refs: ['web\\register.tsx', 'web/register.css'],
+            description: '用户注册',
+            reason: '代码里有、树上没有',
+          },
+        ],
+      }),
+      IDS,
+    );
+    assert.equal(out.actions.length, 1);
+    const action = out.actions[0]!;
+    assert.equal(action.kind, 'add');
+    if (action.kind !== 'add') return;
+    assert.equal(action.parentId, 'n2');
+    assert.equal(action.name, '注册页');
+    assert.equal(action.nodeKind, 'feature');
+    assert.deepEqual(action.refs, ['web/register.tsx', 'web/register.css']);
+    assert.equal(action.description, '用户注册');
+  });
+
+  it('add 的 parentId 不在白名单 ⇒ 拒绝并留痕（不许挂到不存在的父下）', () => {
+    const out = parseRepairPlan(
+      reply({ actions: [{ kind: 'add', parentId: 'ghost', name: '编的', reason: 'x' }] }),
+      IDS,
+    );
+    assert.equal(out.actions.length, 0);
+    assert.ok(out.rejected.some((item) => item.reason.includes('parentId')));
+  });
+
+  it('add 缺 name ⇒ 拒绝（空名字不是节点）', () => {
+    const out = parseRepairPlan(
+      reply({ actions: [{ kind: 'add', parentId: 'n1', name: '   ', reason: 'x' }] }),
+      IDS,
+    );
+    assert.equal(out.actions.length, 0);
+    assert.ok(out.rejected.some((item) => item.reason.includes('name')));
+  });
+});
