@@ -773,6 +773,29 @@ check('AI 修树：结果页逐条显示已执行（✓/✗）、计数与回滚
   return html;
 });
 
+check('AI 修树：旧宿主只返回方案时不崩（降级说明）', () => {
+  const html = renderToStaticMarkup(
+    React.createElement(AiRepairModal, {
+      busy: false,
+      nodeNameOf: () => '',
+      outcome: {
+        status: 'ok',
+        summary: '旧宿主只提议',
+        route: 'test / model',
+        nodeCount: 12,
+        actions: [],
+        uncertain: [],
+        rejected: [],
+        mechanical: { actions: [], notes: [] },
+      },
+      error: undefined,
+      onClose: () => {},
+    }),
+  );
+  if (!html.includes('只返回方案')) throw new Error('旧宿主没有 applied/counts 时必须降级说明，而不是崩');
+  return html;
+});
+
 check('AI 修树：失败要说出来（不许静默）', () => {
   const html = renderToStaticMarkup(
     React.createElement(AiRepairModal, {

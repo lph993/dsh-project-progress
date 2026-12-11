@@ -1058,6 +1058,9 @@ export function AiRepairModal(props: {
   onClose: () => void;
 }): React.ReactElement {
   const ok = props.outcome !== undefined && props.outcome.status === 'ok' ? props.outcome : undefined;
+  /** 旧宿主不返回 applied/counts（只提议）⇒ 降级展示，不许崩。 */
+  const applied = ok?.applied ?? [];
+  const counts = ok?.counts;
   const nodeName = (id: string): string => {
     const name = props.nodeNameOf(id);
     return name === '' ? id : name;
@@ -1117,7 +1120,13 @@ export function AiRepairModal(props: {
       React.createElement(
         'div',
         { style: { fontWeight: 600, marginBottom: 4 } },
-        props.busy ? 'AI 修树中…' : 'AI 修树（已自动执行）',
+        props.busy
+          ? 'AI 修树中…'
+          : ok !== undefined
+            ? 'AI 修树（已自动执行）'
+            : props.error !== undefined
+              ? 'AI 修树失败'
+              : 'AI 修树',
       ),
       props.busy
         ? React.createElement(
@@ -1131,15 +1140,26 @@ export function AiRepairModal(props: {
             'div',
             { style: styles.note, whiteSpace: 'pre-line' as const },
             ok.summary !== '' ? `${ok.summary}\n` : '模型没有给总述（不编）。\n',
-            countsLine(ok.counts),
+            counts !== undefined
+              ? countsLine(counts)
+              : '（这台宿主只返回方案、没有执行 —— 重启宿主后再试）',
             ok.snapshot !== undefined ? `\n回滚点：${ok.snapshot}（可在节点菜单里回滚）` : '',
           )
         : null,
-      ok !== undefined && ok.applied.length > 0
+      ok !== undefined &&
+      applied.some((item) => item.status === 'ok') &&
+      ok.snapshot === undefined
+        ? React.createElement(
+            'div',
+            { style: { ...styles.error, marginTop: 6 }, 'data-pm-repair-snapshot-warning': '1' },
+            '⚠ 没建成回滚点：这次修改无法一键回滚，请自行确认结果。',
+          )
+        : null,
+      applied.length > 0
         ? React.createElement(
             'div',
             { style: { ...styles.note, ...styles.modalScroll, marginTop: 8 }, 'data-pm-repair-applied': '1' },
-            ok.applied.map((item, index) =>
+            applied.map((item, index) =>
               React.createElement(
                 'div',
                 {
@@ -2688,7 +2708,8 @@ export function BoardView(props: BoardViewProps): React.ReactElement {
             type: 'button',
             style: styles.headerButton,
             onClick: askAiBuild,
-            disabled: generating,
+            /* 0.3.78：修树期间不许再点建树 —— 两边同时改树会互相踩。 */
+            disabled: generating || repairBusy,
             title:
               '让模型读目录骨架与关键文件签名，生成功能点/任务点，并同批给出相对工作量与完成度初判' +
               '（生成期间可点弹窗里的「停止生成」中途停住）',

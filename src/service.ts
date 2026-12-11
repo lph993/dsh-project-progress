@@ -10734,8 +10734,19 @@ export class ProjectService {
         if (await this.isRootNode(action.nodeId, sessionId)) {
           return [{ kind: 'merge', target: action.nodeId, status: 'skipped', message: '根节点不动（提示词纪律）' }];
         }
-        /** 先把子节点搬到目标下，空了再删；搬不动就保留并如实说。 */
         const before = await this.derive(sessionId);
+        /**
+         * **目标在被合并节点之下 ⇒ 拒绝**（0.3.78 审查发现的数据丢失风险）。
+         *
+         * 否则：先把子节点搬进「目标」（它在 nodeId 的子树里），再删 nodeId ——
+         * 等于把目标连同整枝一起删掉。
+         */
+        if (this.isInSubtree(before.graph, action.intoNodeId, action.nodeId)) {
+          return [
+            failed(action.nodeId, '合并目标在被合并节点之下（会连整枝一起删），已跳过'),
+          ];
+        }
+        /** 先把子节点搬到目标下，空了再删；搬不动就保留并如实说。 */
         const children = before.derived.index.childrenOf.get(action.nodeId) ?? [];
         for (const child of children) {
           const moved = await this.reparentSubtree({
@@ -10759,6 +10770,31 @@ export class ProjectService {
         if (remaining.length > 0) {
           return [failed(action.nodeId, '子节点没搬空，保留该节点（未删除）')];
         }
+        /**
+         * **refs 不能丢**（0.3.78 审查发现）：直接删会把源节点的 refs 一起删掉 ⇒ 覆盖缺口。
+         * 先把源 refs 并进目标；并失败（身份冲突）就保留源节点，让它继续背覆盖 ——
+         * 宁可多一个空壳，也不要无声地丢覆盖。
+         */
+        const sourceRefs = (before.graph.nodes[action.nodeId]?.refs ?? []).map((ref) => ref.target);
+        if (sourceRefs.length > 0) {
+          const targetRefs = (before.graph.nodes[action.intoNodeId]?.refs ?? []).map((ref) => ref.target);
+          const union = [...new Set([...targetRefs, ...sourceRefs])];
+          const mergedRefs = await this.updateRefs({
+            nodeId: action.intoNodeId,
+            paths: union,
+            ...sid,
+          });
+          if (mergedRefs.status !== 'ok') {
+            return [
+              failed(
+                action.nodeId,
+                `子节点已搬走，但 refs 合并失败（${
+                  'message' in mergedRefs ? String(mergedRefs.message) : mergedRefs.status
+                }），保留原节点`,
+              ),
+            ];
+          }
+        }
         const deleted = await this.deleteForRepair(action.nodeId, sessionId, budget);
         if (deleted.status === 'ok') return [ok(action.nodeId, { message: '已合并（子节点已搬走、空壳已删）' })];
         return [failed(action.nodeId, deleted.message ?? '合并后的删除被拒')];
@@ -10772,6 +10808,18 @@ export class ProjectService {
         return [failed(action.nodeId, deleted.message ?? '删除被拒')];
       }
     }
+  }
+
+  /** `nodeId` 是否在 `ancestorId` 的子树里（严格：不含 ancestor 自身）。 */
+  private isInSubtree(graph: GraphSnapshot, nodeId: string, ancestorId: string): boolean {
+    let current = graph.nodes[nodeId];
+    const seen = new Set<string>();
+    while (current !== undefined && current.parentId !== null && !seen.has(current.id)) {
+      if (current.parentId === ancestorId) return true;
+      seen.add(current.id);
+      current = graph.nodes[current.parentId];
+    }
+    return false;
   }
 
   /** 这个节点是不是根（`parentId === null`）—— 修树时根不动（提示词纪律，这里兜一道）。 */

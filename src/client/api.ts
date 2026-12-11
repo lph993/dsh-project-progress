@@ -377,8 +377,12 @@ export type AiRepairOutcome =
       summary: string;
       /** 提议的动作（已执行；`applied` 是逐条结果）。 */
       actions: AiRepairAction[];
-      applied: AiRepairApplied[];
-      counts: AiRepairCounts;
+      /**
+       * 逐条结果。**旧宿主（0.3.71–0.3.75）没有这个字段**（那时只提议、不执行）——
+       * 所以它是可选的：客户端必须先刷新、宿主还没重启时，面板要能降级而不是崩。
+       */
+      applied?: AiRepairApplied[];
+      counts?: AiRepairCounts;
       /** 执行前自动打的那个回滚点（批量时取第一个）。 */
       snapshot?: string;
       /** 模型自己说拿不准的部分（原样展示，供人判断）。 */

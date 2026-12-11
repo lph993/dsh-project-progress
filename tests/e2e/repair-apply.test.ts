@@ -160,3 +160,112 @@ test('AI 修树：坏动作（编造 id）被拒并留痕，不影响其他动�
   ctx.disposeAll();
   rmSync(workspace, { recursive: true, force: true });
 });
+
+test('AI 修树：merge 把源节点的 refs 并进目标（不丢覆盖）', async () => {
+  const workspace = mkdtempSync(join(tmpdir(), 'pm-repair-merge-'));
+  mkdirSync(join(workspace, 'web'), { recursive: true });
+  mkdirSync(join(workspace, 'server'), { recursive: true });
+  writeFileSync(join(workspace, 'web', 'a.ts'), 'export const a = 1;\n');
+  writeFileSync(join(workspace, 'server', 'b.ts'), 'export const b = 1;\n');
+
+  const ctx = createFakeContext({ workspace });
+  ctx.services.set('agentDefaultModel', { currentSelection: () => ({ provider: 'p', model: 'm' }) });
+  ctx.services.set('llm', { stream: () => { throw new Error('本测试走注入的假流'); } });
+  const module = (await import('../../lib/index.js')) as {
+    apply(ctx: unknown, config: unknown): Promise<void>;
+  };
+  await module.apply(ctx, {});
+  const service = ctx.services.get('projectManager') as {
+    noteWorkspaceRoot(root: string | undefined): void;
+    addNode(input: Record<string, unknown>): Promise<{ nodeId?: string }>;
+    aiRepairTree(input: Record<string, unknown>): Promise<Record<string, unknown>>;
+    board(): Promise<{
+      nodes: Array<{ id: string; name: string; parentId: string | null; refs?: Array<{ target: string }> }>;
+    }>;
+  };
+  service.noteWorkspaceRoot(workspace);
+
+  const root = (await service.addNode({ parentId: null, name: 'demo', kind: 'feature' })).nodeId as string;
+  const a = (
+    await service.addNode({
+      parentId: root,
+      name: '前端',
+      kind: 'feature',
+      refs: [{ type: 'dir', target: 'web' }],
+    })
+  ).nodeId as string;
+  const b = (
+    await service.addNode({
+      parentId: root,
+      name: '服务端',
+      kind: 'feature',
+      refs: [{ type: 'dir', target: 'server' }],
+    })
+  ).nodeId as string;
+
+  const plan = JSON.stringify({
+    summary: '两个枝是同一件事',
+    actions: [{ kind: 'merge', nodeId: a, intoNodeId: b, reason: '讲同一件事' }],
+  });
+  const result = (await service.aiRepairTree({
+    apply: true,
+    stream: { stream: () => streamOf(plan) },
+  })) as { counts?: { merged: number; failed: number } };
+  assert.equal(result.counts?.merged, 1, JSON.stringify(result));
+  assert.equal(result.counts?.failed, 0);
+
+  const board = await service.board();
+  const target = board.nodes.find((node) => node.id === b);
+  const paths = (target?.refs ?? []).map((ref) => ref.target).sort();
+  assert.deepEqual(paths, ['server', 'web'], '源节点的 refs 必须并进目标（否则覆盖被无声丢掉）');
+  assert.ok(!board.nodes.some((node) => node.id === a), '空壳应被删除');
+
+  ctx.disposeAll();
+  rmSync(workspace, { recursive: true, force: true });
+});
+
+test('AI 修树：merge 目标在源节点子树里 ⇒ 拒绝（否则会连整枝一起删）', async () => {
+  const workspace = mkdtempSync(join(tmpdir(), 'pm-repair-merge-cycle-'));
+  mkdirSync(join(workspace, 'web'), { recursive: true });
+  writeFileSync(join(workspace, 'web', 'a.ts'), 'export const a = 1;\n');
+
+  const ctx = createFakeContext({ workspace });
+  ctx.services.set('agentDefaultModel', { currentSelection: () => ({ provider: 'p', model: 'm' }) });
+  ctx.services.set('llm', { stream: () => { throw new Error('本测试走注入的假流'); } });
+  const module = (await import('../../lib/index.js')) as {
+    apply(ctx: unknown, config: unknown): Promise<void>;
+  };
+  await module.apply(ctx, {});
+  const service = ctx.services.get('projectManager') as {
+    noteWorkspaceRoot(root: string | undefined): void;
+    addNode(input: Record<string, unknown>): Promise<{ nodeId?: string }>;
+    aiRepairTree(input: Record<string, unknown>): Promise<Record<string, unknown>>;
+    board(): Promise<{ nodes: Array<{ id: string; name: string }> }>;
+  };
+  service.noteWorkspaceRoot(workspace);
+
+  const root = (await service.addNode({ parentId: null, name: 'demo', kind: 'feature' })).nodeId as string;
+  const a = (await service.addNode({ parentId: root, name: '父枝', kind: 'feature' })).nodeId as string;
+  const b = (await service.addNode({ parentId: a, name: '子枝', kind: 'task' })).nodeId as string;
+
+  const plan = JSON.stringify({
+    summary: '想并进子枝（错的）',
+    actions: [{ kind: 'merge', nodeId: a, intoNodeId: b, reason: '错误的方案' }],
+  });
+  const result = (await service.aiRepairTree({
+    apply: true,
+    stream: { stream: () => streamOf(plan) },
+  })) as { counts?: { merged: number; failed: number }; applied?: Array<{ message?: string }> };
+  assert.equal(result.counts?.merged, 0);
+  assert.equal(result.counts?.failed, 1);
+  assert.ok(
+    (result.applied ?? []).some((item) => (item.message ?? '').includes('之下')),
+    `应当明确拒绝并说明原因：${JSON.stringify(result.applied)}`,
+  );
+  const board = await service.board();
+  assert.ok(board.nodes.some((node) => node.id === a), '源节点必须保留');
+  assert.ok(board.nodes.some((node) => node.id === b), '目标（在源子树里）必须保留');
+
+  ctx.disposeAll();
+  rmSync(workspace, { recursive: true, force: true });
+});

@@ -626,7 +626,7 @@
  *
  * ⚠️ 本批必须重启宿主；之后刷新页面。
  */
-export const HOST_BATCH = 93;
+export const HOST_BATCH = 94;
 
 /** 批次的中文说法（界面直接用，免得每处各写一遍）。 */
 export function describeHostBatch(batch: number | undefined): string {

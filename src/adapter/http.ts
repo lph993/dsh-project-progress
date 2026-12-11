@@ -405,10 +405,13 @@ export function registerRoutes(
 
           case 'POST /pm/ai/repair': {
             /**
-             * **AI 修树（默认直接执行）**（0.3.76，用户口径："AI 审树就相当于修树……不用确认"）。
+             * **AI 修树**（0.3.76；0.3.78 修正默认值）。
              *
-             * - `apply: true`（默认）：提议 → **自动执行**（先打回滚点；新增/移动/合并/删除都执行）；
-             * - `apply: false`：只提议（保留给"只想看看"的调用方）。
+             * - `apply: true`（**必须显式**）：提议 → **自动执行**（先打回滚点；新增/移动/合并/删除都执行）；
+             * - 不带 `apply` 或 `false`：只提议（旧客户端/只想看看的调用方）。
+             *
+             * 用户口径："AI 审树就相当于修树……不用确认"；但**默认不执行**，
+             * 否则旧面板一次"看看方案"就会直接改树（审查发现的兼容性风险）。
              *
              * 与 `pm_ai_repair` 工具的区别：工具仍然只提议（模型在会话里看方案），
              * 面板按钮走这里 —— 用户点了一下 = 授权这一轮自动改树。
@@ -427,7 +430,14 @@ export function registerRoutes(
               typeof parsed.sessionId === 'string' && parsed.sessionId !== ''
                 ? parsed.sessionId
                 : (params.get('sessionId') ?? undefined);
-            const apply = parsed.apply !== false;
+            /**
+             * **默认只提议**（0.3.78 审查修正）：只有调用方**显式**传 `apply: true` 才自动执行。
+             *
+             * 为什么不能默认 true：旧客户端（0.3.71–0.3.75）的按钮会先弹确认框、再"只提议"，
+             * 它发请求时没有 `apply` —— 如果宿主默认执行，一次"看看方案"就会**直接改树**。
+             * 新面板（0.3.76+）会显式带 `apply: true`（它已经没有确认步骤）。
+             */
+            const apply = parsed.apply === true;
             const outcome = await service.runPanelIntent(sessionId, () =>
               service.aiRepairTree({
                 ...(sessionId !== undefined ? { sessionId } : {}),
